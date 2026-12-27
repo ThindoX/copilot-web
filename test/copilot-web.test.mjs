@@ -1,21 +1,23 @@
 import assert from "node:assert/strict"
+import crypto from "node:crypto"
 import fs from "node:fs"
 import http from "node:http"
 import os from "node:os"
 import path from "node:path"
 import test from "node:test"
-import { execFileSync } from "node:child_process"
+import { execFileSync, spawn } from "node:child_process"
 
 import * as pluginModule from "../index.mjs"
 import * as opencodeModule from "../opencode.mjs"
 import { startServer } from "../server.mjs"
+import { CopilotBrowserDriver } from "../lib/browser-driver.mjs"
 import { DEFAULT_LOCAL_PORT, PACKAGE_VERSION } from "../lib/constants.mjs"
 import { StateStore } from "../lib/store.mjs"
 import { ToolCallStreamSplitter, extractToolCallsFromText } from "../lib/tool-bridge.mjs"
 import { buildClientConfig, formatMcpEndpoint } from "../lib/tunnel.mjs"
 import { resolveWorkspacePath } from "../lib/workspace-tools.mjs"
 
-function makeTempDir(prefix = "cmb-test-") {
+function makeTempDir(prefix = "cw-test-") {
   return fs.mkdtempSync(path.join(os.tmpdir(), prefix))
 }
 
@@ -41,15 +43,15 @@ function rawHttpRequest({ port, method = "GET", reqPath = "/", headers = {}, bod
 
 test("1. Export contract & Magpie plugin metadata", async () => {
   const indexKeys = Object.keys(pluginModule)
-  assert.deepEqual(indexKeys, ["CopilotMcpBridgePlugin"])
-  assert.equal(typeof pluginModule.CopilotMcpBridgePlugin, "function")
+  assert.deepEqual(indexKeys, ["CopilotWebPlugin"])
+  assert.equal(typeof pluginModule.CopilotWebPlugin, "function")
 
   const ocKeys = Object.keys(opencodeModule)
-  assert.deepEqual(ocKeys, ["CopilotMcpBridgePlugin"])
-  assert.equal(opencodeModule.CopilotMcpBridgePlugin, pluginModule.CopilotMcpBridgePlugin)
+  assert.deepEqual(ocKeys, ["CopilotWebPlugin"])
+  assert.equal(opencodeModule.CopilotWebPlugin, pluginModule.CopilotWebPlugin)
 
-  const hooks = await pluginModule.CopilotMcpBridgePlugin({}, { local_proxy: false })
-  assert.equal(hooks.auth.provider, "copilot-mcp-bridge")
+  const hooks = await pluginModule.CopilotWebPlugin({}, { local_proxy: false })
+  assert.equal(hooks.auth.provider, "copilot-web")
   const manifest = JSON.parse(fs.readFileSync(new URL("../package.json", import.meta.url), "utf8"))
   assert.equal(manifest.version, PACKAGE_VERSION)
   assert.equal(manifest.magpie.page.service.port, DEFAULT_LOCAL_PORT)
@@ -64,11 +66,11 @@ test("1. Export contract & Magpie plugin metadata", async () => {
   // config() registers provider matching auth.provider
   const cfg = {}
   await hooks.config(cfg)
-  assert.deepEqual(Object.keys(cfg.provider), ["copilot-mcp-bridge"])
-  assert.ok(cfg.provider["copilot-mcp-bridge"].models["copilot-web-auto"])
+  assert.deepEqual(Object.keys(cfg.provider), ["copilot-web"])
+  assert.ok(cfg.provider["copilot-web"].models["copilot-web-auto"])
 
   // provider.models accepts both (provider, { auth }) and (getAuth)
-  const m1 = await hooks.provider.models(cfg.provider["copilot-mcp-bridge"], { auth: {} })
+  const m1 = await hooks.provider.models(cfg.provider["copilot-web"], { auth: {} })
   const m2 = await hooks.provider.models(async () => ({ key: "local" }))
   assert.ok(Object.keys(m1).length >= 5)
   assert.equal(Object.keys(m1).length, Object.keys(m2).length)
@@ -92,7 +94,7 @@ test("Standalone upgrades migrate the legacy gateway default without resetting c
 })
 
 test("2. Gateway security checks (Host, Origin, Content-Type, API key, /health redaction, non-loopback refusal)", async () => {
-  const dataDir = makeTempDir("cmb-sec-")
+  const dataDir = makeTempDir("cw-sec-")
   const fakeDriver = {
     getStatus: async () => ({ cdpConnected: false, hasCopilotTab: false }),
     inspectDom: async () => ({ ok: false, error: "not connected" }),
@@ -100,7 +102,7 @@ test("2. Gateway security checks (Host, Origin, Content-Type, API key, /health r
   }
 
   // Refuse non-loopback bind without API key
-  const noKeyDir = makeTempDir("cmb-nokey-")
+  const noKeyDir = makeTempDir("cw-nokey-")
   const noKeyStore = new StateStore(noKeyDir)
   noKeyStore.update({ requireApiKey: false })
   await assert.rejects(
@@ -111,7 +113,7 @@ test("2. Gateway security checks (Host, Origin, Content-Type, API key, /health r
   const svc = await startServer({ port: 0, mcpPort: 0, dataDir, driver: fakeDriver })
   try {
     const apiKey = svc.store.get().apiKey
-    assert.ok(apiKey.startsWith("cmb_"))
+    assert.ok(apiKey.startsWith("cw_"))
 
     // Forged Host header rejected
     const badHost = await rawHttpRequest({
@@ -188,7 +190,7 @@ test("2. Gateway security checks (Host, Origin, Content-Type, API key, /health r
 })
 
 test("3. OpenAI Chat/Responses & Anthropic Messages (streaming + non-streaming + tool bridge)", async () => {
-  const dataDir = makeTempDir("cmb-proto-")
+  const dataDir = makeTempDir("cw-proto-")
   const fakeDriver = {
     getStatus: async () => ({ cdpConnected: true, hasCopilotTab: true }),
     ask: async (_prompt, { onDelta }) => {
@@ -213,7 +215,7 @@ test("3. OpenAI Chat/Responses & Anthropic Messages (streaming + non-streaming +
       reqPath: "/v1/chat/completions",
       headers,
       body: JSON.stringify({
-        model: "copilot-mcp-bridge/copilot-gpt-deep",
+        model: "copilot-web/copilot-gpt-deep",
         messages: [{ role: "user", content: "read a.txt" }],
         tools: [{ type: "function", function: { name: "read_file", parameters: { type: "object" } } }],
       }),
@@ -293,9 +295,9 @@ test("4. ToolCallStreamSplitter flushes plain '<' immediately and repairs split 
 })
 
 test("5. Coding Tools MCP workspace server: auth modes, Safe vs Trusted, confinement, and inbox/outbox relay", async () => {
-  const dataDir = makeTempDir("cmb-mcp-")
-  const wsDir = makeTempDir("cmb-ws-")
-  const outsideDir = makeTempDir("cmb-outside-")
+  const dataDir = makeTempDir("cw-mcp-")
+  const wsDir = makeTempDir("cw-ws-")
+  const outsideDir = makeTempDir("cw-outside-")
   fs.writeFileSync(path.join(wsDir, "AGENTS.md"), "Follow repo rules.\n")
   fs.writeFileSync(path.join(wsDir, "hello.txt"), "line1\nline2\nline3\n")
   fs.writeFileSync(path.join(outsideDir, "secret.txt"), "TOP_SECRET")
@@ -468,7 +470,7 @@ test("6. Tunnel endpoint & client config formatting + local_proxy toggle", async
   const cfgJson = JSON.parse(
     buildClientConfig("https://abc.trycloudflare.com/mcp", { authMode: "bearer", mcpKey: "k123" }),
   )
-  assert.equal(cfgJson.mcpServers["copilot-mcp-bridge"].headers.Authorization, "Bearer k123")
+  assert.equal(cfgJson.mcpServers["copilot-web"].headers.Authorization, "Bearer k123")
 
   // Turning local_proxy off stops the local server
   let localProxy = true
@@ -481,7 +483,7 @@ test("6. Tunnel endpoint & client config formatting + local_proxy toggle", async
       return undefined
     },
   }
-  const hooks = await pluginModule.CopilotMcpBridgePlugin({ magpie: magpieMock })
+  const hooks = await pluginModule.CopilotWebPlugin({ magpie: magpieMock })
   // Wait briefly for local service to start
   let up = false
   for (let i = 0; i < 20; i++) {
@@ -499,7 +501,7 @@ test("6. Tunnel endpoint & client config formatting + local_proxy toggle", async
   // Toggle local_proxy=false and invoke loader fetch to stop immediately
   localProxy = false
   const loader = await hooks.auth.loader(async () => ({ key: "local" }))
-  const modelsRes = await loader.fetch("https://copilot-mcp-bridge.local/v1/models", { method: "GET" })
+  const modelsRes = await loader.fetch("https://copilot-web.local/v1/models", { method: "GET" })
   assert.equal(modelsRes.status, 200)
 
   // Confirm port is now closed
@@ -513,9 +515,9 @@ test("6. Tunnel endpoint & client config formatting + local_proxy toggle", async
 })
 
 test("7. local_proxy=false serializes concurrent requests via shared module-level driver", async () => {
-  const prevDir = process.env.COPILOT_MCP_BRIDGE_DIR
+  const prevDir = process.env.COPILOT_WEB_DIR
   const dataDir = makeTempDir()
-  process.env.COPILOT_MCP_BRIDGE_DIR = dataDir
+  process.env.COPILOT_WEB_DIR = dataDir
 
   let inflight = 0
   let maxInflight = 0
@@ -546,7 +548,7 @@ test("7. local_proxy=false serializes concurrent requests via shared module-leve
     const store = new StateStore(dataDir)
     store.update({ cdpUrl: `http://127.0.0.1:${cdpPort}`, autoLaunchBrowser: false })
 
-    const hooks = await pluginModule.CopilotMcpBridgePlugin(
+    const hooks = await pluginModule.CopilotWebPlugin(
       {
         magpie: {
           option(_id, key) {
@@ -559,7 +561,7 @@ test("7. local_proxy=false serializes concurrent requests via shared module-leve
     )
     const loader = await hooks.auth.loader(async () => ({ key: "local" }))
     const makeReq = () =>
-      loader.fetch("https://copilot-mcp-bridge.local/v1/chat/completions", {
+      loader.fetch("https://copilot-web.local/v1/chat/completions", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
@@ -578,14 +580,14 @@ test("7. local_proxy=false serializes concurrent requests via shared module-leve
     assert.equal(events[2].type, "start")
   } finally {
     await new Promise((resolve) => fakeCdp.close(resolve))
-    if (prevDir === undefined) delete process.env.COPILOT_MCP_BRIDGE_DIR
-    else process.env.COPILOT_MCP_BRIDGE_DIR = prevDir
+    if (prevDir === undefined) delete process.env.COPILOT_WEB_DIR
+    else process.env.COPILOT_WEB_DIR = prevDir
     fs.rmSync(dataDir, { recursive: true, force: true })
   }
 })
 
 test("8. Enable/disable toggle pauses /v1 requests and boot/UI handle trailing-slash proxy paths", async () => {
-  const dataDir = makeTempDir("cmb-toggle-")
+  const dataDir = makeTempDir("cw-toggle-")
   const fakeDriver = {
     getStatus: async () => ({ cdpConnected: true, hasCopilotTab: true, page: { hasInput: true } }),
     inspectDom: async () => ({ ok: true }),
@@ -686,6 +688,188 @@ test("8. Enable/disable toggle pauses /v1 requests and boot/UI handle trailing-s
     assert.match(uiHtml.text, /一键启用/)
   } finally {
     await svc.stop()
+    fs.rmSync(dataDir, { recursive: true, force: true })
+  }
+})
+
+test("9. Browser lifecycle ownership, window state API, and watchdog cleanup", async () => {
+  const dataDir = makeTempDir("cw-life-")
+  let winState = "normal"
+  let closeCalled = false
+  let port = 0
+
+  const fakeCdp = http.createServer((req, res) => {
+    if (req.url === "/json/list") {
+      if (closeCalled) {
+        res.writeHead(503)
+        res.end()
+        return
+      }
+      res.writeHead(200, { "Content-Type": "application/json" })
+      res.end(
+        JSON.stringify([
+          {
+            id: "p1",
+            type: "page",
+            url: "https://copilot.cloud.microsoft/chat/",
+            webSocketDebuggerUrl: `ws://127.0.0.1:${port}/page`,
+          },
+        ]),
+      )
+      return
+    }
+    if (req.url === "/json/version") {
+      res.writeHead(200, { "Content-Type": "application/json" })
+      res.end(JSON.stringify({ webSocketDebuggerUrl: `ws://127.0.0.1:${port}/browser` }))
+      return
+    }
+    res.writeHead(404)
+    res.end()
+  })
+
+  fakeCdp.on("upgrade", (req, socket) => {
+    const key = req.headers["sec-websocket-key"]
+    const accept = crypto
+      .createHash("sha1")
+      .update(`${key}258EAFA5-E914-47DA-95CA-C5AB0DC85B11`)
+      .digest("base64")
+    socket.write(
+      `HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ${accept}\r\n\r\n`,
+    )
+    socket.on("data", (buf) => {
+      if (buf.length < 6) return
+      const opcode = buf[0] & 0x0f
+      if (opcode === 0x8) {
+        socket.end()
+        return
+      }
+      if (opcode !== 0x1) return
+      let plen = buf[1] & 0x7f
+      let off = 2
+      if (plen === 126) {
+        plen = buf.readUInt16BE(2)
+        off = 4
+      }
+      const mask = buf.subarray(off, off + 4)
+      const data = buf.subarray(off + 4, off + 4 + plen)
+      const decoded = Buffer.alloc(plen)
+      for (let i = 0; i < plen; i++) decoded[i] = data[i] ^ mask[i & 3]
+      const msg = JSON.parse(decoded.toString("utf8"))
+      let result = {}
+      if (msg.method === "SystemInfo.getProcessInfo") result = { processInfo: [{ id: 99999, type: "browser" }] }
+      else if (msg.method === "Browser.getWindowForTarget") result = { windowId: 7, bounds: { windowState: winState } }
+      else if (msg.method === "Browser.setWindowBounds") {
+        winState = msg.params.bounds.windowState
+        result = {}
+      } else if (msg.method === "Browser.getWindowBounds") result = { bounds: { windowState: winState } }
+      else if (msg.method === "Page.bringToFront") result = {}
+      else if (msg.method === "Browser.close") {
+        closeCalled = true
+        result = {}
+      }
+      const payload = Buffer.from(JSON.stringify({ id: msg.id, result }))
+      const hdr =
+        payload.length < 126
+          ? Buffer.from([0x81, payload.length])
+          : Buffer.from([0x81, 126, (payload.length >> 8) & 0xff, payload.length & 0xff])
+      socket.write(Buffer.concat([hdr, payload]))
+    })
+  })
+
+  await new Promise((resolve) => fakeCdp.listen(0, "127.0.0.1", resolve))
+  port = fakeCdp.address().port
+
+  try {
+    const store = new StateStore(dataDir)
+    assert.equal(store.get().browserMode, "background")
+    assert.equal(store.get().browserAutostart, true)
+    store.update({ cdpUrl: `http://127.0.0.1:${port}`, browserMode: "invalid", browserAutostart: "bad" })
+    const reloaded = new StateStore(dataDir)
+    assert.equal(reloaded.get().browserMode, "background")
+    assert.equal(reloaded.get().browserAutostart, true)
+
+    const driver = new CopilotBrowserDriver({ store: reloaded, spawnWatchdog: false })
+    const unowned = await driver.closeBrowser({ onlyOwned: true, timeoutMs: 400 })
+    assert.equal(unowned.closed, false)
+    assert.equal(unowned.reason, "not_owned")
+    assert.equal(closeCalled, false)
+
+    const svc = await startServer({ port: 0, mcpPort: 0, dataDir, driver })
+    try {
+      const uiToken = svc.store.uiToken
+      const minRes = await rawHttpRequest({
+        port: svc.port,
+        method: "POST",
+        reqPath: "/api/ui/window-state",
+        headers: { "Content-Type": "application/json", "X-UI-Token": uiToken },
+        body: JSON.stringify({ state: "minimized" }),
+      })
+      assert.equal(minRes.status, 200)
+      assert.equal(minRes.json.windowState, "minimized")
+
+      const cfgRes = await rawHttpRequest({
+        port: svc.port,
+        method: "POST",
+        reqPath: "/api/ui/config",
+        headers: { "Content-Type": "application/json", "X-UI-Token": uiToken },
+        body: JSON.stringify({ browserMode: "visible", browserAutostart: false }),
+      })
+      assert.equal(cfgRes.status, 200)
+      assert.equal(cfgRes.json.config.browserMode, "visible")
+      assert.equal(cfgRes.json.config.browserAutostart, false)
+      assert.equal(winState, "normal")
+
+      driver._writeBrowserRecord({
+        pid: 0,
+        cdpPort: port,
+        cdpUrl: `http://127.0.0.1:${port}`,
+        profileDir: path.resolve(reloaded.chromeProfileDir),
+        ownerPid: process.pid,
+        token: "owned-token",
+        startedAt: Date.now(),
+      })
+      await svc.stop({ closeBrowser: true })
+      assert.equal(closeCalled, true)
+      assert.equal(fs.existsSync(driver._browserRecordFile()), false)
+    } finally {
+      await svc.stop({ closeBrowser: false }).catch(() => {})
+    }
+
+    const dummyBrowser = spawn(process.execPath, ["-e", "setInterval(()=>{},1000)"], { stdio: "ignore" })
+    const dummyParent = spawn(process.execPath, ["-e", "setInterval(()=>{},1000)"], { stdio: "ignore" })
+    const recFile = path.join(dataDir, "wd-browser.json")
+    fs.writeFileSync(recFile, JSON.stringify({ pid: dummyBrowser.pid, token: "wd-tok" }))
+    const wdPath = new URL("../lib/browser-watchdog.mjs", import.meta.url)
+    const wd = spawn(process.execPath, [path.resolve(wdPath.pathname.replace(/^\/([A-Za-z]:)/, "$1"))], {
+      env: {
+        ...process.env,
+        COPILOT_WATCHDOG_CFG: JSON.stringify({
+          parentPid: dummyParent.pid,
+          browserPid: dummyBrowser.pid,
+          cdpUrl: "",
+          recordFile: recFile,
+          token: "wd-tok",
+        }),
+      },
+      stdio: "ignore",
+    })
+    await new Promise((r) => setTimeout(r, 500))
+    dummyParent.kill("SIGKILL")
+    await new Promise((r) => wd.once("exit", r))
+    await new Promise((r) => setTimeout(r, 400))
+    let alive = true
+    try {
+      process.kill(dummyBrowser.pid, 0)
+    } catch {
+      alive = false
+    }
+    assert.equal(alive, false, "watchdog must terminate owned browser after parent exit")
+    assert.equal(fs.existsSync(recFile), false)
+  } finally {
+    await new Promise((resolve) => {
+      fakeCdp.close(resolve)
+      fakeCdp.closeAllConnections?.()
+    })
     fs.rmSync(dataDir, { recursive: true, force: true })
   }
 })

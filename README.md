@@ -1,6 +1,6 @@
-<p align="center"><img src="page/icon.png" width="96" alt="Copilot MCP Bridge"></p>
+<p align="center"><img src="page/icon.png" width="96" alt="Copilot 网页版"></p>
 
-# Copilot MCP Bridge (`copilot-mcp-bridge`)
+# Copilot 网页版 (`copilot-web`)
 
 <p align="center">
   <a href="https://x.com/yedabinbinah"><img src="https://img.shields.io/badge/Follow-%40yedabinbinah-000000?style=for-the-badge&logo=x&logoColor=white" alt="Follow @yedabinbinah on X"></a>
@@ -30,19 +30,19 @@
 
 1. **安装插件**：
    ```bash
-   magpie plugin add copilot-mcp-bridge
-   magpie plugin login copilot-mcp-bridge
+   magpie plugin add copilot-web
+   magpie plugin login copilot-web
    ```
    登录时输入 `local` 即可。
-2. **打开并登录 Copilot**：在 Magpie 侧边栏打开 **Copilot MCP Bridge**，点击 **「打开 Copilot 网页」**，在弹出的 Chrome / Edge 窗口中登录 `https://copilot.cloud.microsoft/chat/`。
+2. **打开并登录 Copilot**：在 Magpie 侧边栏打开 **Copilot 网页版**，点击 **「打开 Copilot 网页」**，在弹出的 Chrome / Edge 窗口中登录 `https://copilot.cloud.microsoft/chat/`。
 3. **开始使用**：
-   - 在 Magpie 中直接选用 `copilot-mcp-bridge` 下的模型；
-   - 或在 Cherry Studio / Claude Code / Codex 中填入 OpenAI 地址 `http://127.0.0.1:14332/v1`（Anthropic 地址 `http://127.0.0.1:14332`）及控制台里的 `cmb_...` 访问密钥；
+   - 在 Magpie 中直接选用 `copilot-web` 下的模型；
+   - 或在 Cherry Studio / Claude Code / Codex 中填入 OpenAI 地址 `http://127.0.0.1:14332/v1`（Anthropic 地址 `http://127.0.0.1:14332`）及控制台里的 `cw_...` 访问密钥；
    - 如需把本地项目暴露给网页端 AI，在侧边栏切换到 **「工作区 MCP (Coding Tools)」** 标签页，填入目录、选好权限模式与认证方式，点击启动 Cloudflare 临时隧道并复制端点即可。
 
 ## 安全说明
 
-- 本地网关仅绑定 `127.0.0.1:14332`，校验 `Host` 与 `Origin`，拦截跨站请求；POST 接口强制要求 `application/json`；`/v1/*` 默认要求 `cmb_...` API Key；`/health` 不返回任何密钥或公网 MCP 地址。
+- 本地网关仅绑定 `127.0.0.1:14332`，校验 `Host` 与 `Origin`，拦截跨站请求；POST 接口强制要求 `application/json`；`/v1/*` 默认要求 `cw_...` API Key；`/health` 不返回任何密钥或公网 MCP 地址。
 - 关闭插件选项 `local_proxy` 会立即停止本地网关、MCP 服务与 Cloudflare 隧道。
 - 工作区 MCP 工具与公网隧道均默认关闭；工作区路径经 `realpath` 严格校验，阻止 `..` 与符号链接越权。
 - 不读取 Magpie 登录库或其他应用的凭据文件。
@@ -55,12 +55,12 @@ npm test
 
 ## Author
 
-Made with ❤️ by **DaBin**. Questions, bug reports and ideas are all welcome — say hi anytime, or [open an issue](https://github.com/DaBinBinah/Copilot-MCP-bridge/issues).
+Made with ❤️ by **DaBin**. Questions, bug reports and ideas are all welcome — say hi anytime, or [open an issue](https://github.com/ThindoX/copilot-web/issues).
 
 - GitHub: [@DaBinBinah](https://github.com/DaBinBinah)
 - X (Twitter): [@yedabinbinah](https://x.com/yedabinbinah)
 
-作者 **DaBin**，欢迎在 GitHub 或 X（推特）上找我反馈问题、交流想法，我会持续更新。也可以直接[提 issue](https://github.com/DaBinBinah/Copilot-MCP-bridge/issues)。
+作者 **DaBin**，欢迎在 GitHub 或 X（推特）上找我反馈问题、交流想法，我会持续更新。也可以直接[提 issue](https://github.com/ThindoX/copilot-web/issues)。
 
 ## License
 

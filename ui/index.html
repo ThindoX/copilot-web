@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Copilot MCP Bridge</title>
+<title>Copilot 网页版</title>
 <style>
   :root {
     color-scheme: light;
@@ -262,7 +262,7 @@
       <div class="app-icon" aria-hidden="true">C</div>
       <div>
         <div class="app-title-row">
-          <span class="app-title">Copilot MCP Bridge</span>
+          <span class="app-title">Copilot 网页版</span>
           <span id="verBadge" class="badge">v0.1.6</span>
         </div>
         <button id="addrCopyBtn" class="addr-copy" type="button" title="点击复制本地地址">
@@ -291,11 +291,12 @@
 
     <div class="hero-actions">
       <button id="primaryActionBtn" class="btn primary lg" type="button">一键启用 · 打开 Copilot 登录</button>
+      <button id="minimizeBtn" class="btn" type="button" hidden>收起到后台</button>
       <button id="refreshBtn" class="btn" type="button">刷新状态</button>
     </div>
 
     <div id="readyTips" class="tips" hidden>
-      <strong>已自动配置完成：</strong>直接在左侧「<strong>会话</strong>」或「<strong>供应商</strong>」选用 <strong>Copilot MCP Bridge</strong> 的模型即可对话，无需填写密钥或端口。
+      <strong>已自动配置完成：</strong>直接在左侧「<strong>会话</strong>」或「<strong>供应商</strong>」选用 <strong>Copilot 网页版</strong> 的模型即可对话，无需填写密钥或端口。
     </div>
 
     <div class="quick-test">
@@ -416,7 +417,7 @@
           </div>
         </div>
         <div class="field">
-          <label>访问密钥 (cmb_...)</label>
+          <label>访问密钥 (cw_...)</label>
           <div class="row" style="margin:0">
             <input id="apiKeyInput" type="text" readonly style="flex:1">
             <button id="copyApiKeyBtn" class="btn" type="button">复制</button>
@@ -446,6 +447,17 @@
             <label for="copilotUrl">Copilot 网页地址</label>
             <input id="copilotUrl" type="text" placeholder="https://copilot.cloud.microsoft/chat/">
           </div>
+          <div class="field">
+            <label for="browserMode">浏览器运行模式</label>
+            <select id="browserMode">
+              <option value="background">后台静默（最小化窗口，推荐）</option>
+              <option value="visible">前台可见窗口</option>
+            </select>
+          </div>
+        </div>
+        <div class="row">
+          <label><input id="browserAutostart" type="checkbox"> 随 Magpie 启动自动预热浏览器（退出时自动关闭）</label>
+          <label><input id="autoLaunchBrowser" type="checkbox"> 请求时若浏览器未运行则自动拉起</label>
         </div>
         <div class="row">
           <label><input id="toolBridge" type="checkbox"> 启用工具调用桥接（Tool Call Bridge）</label>
@@ -572,19 +584,22 @@
       $("statusDesc").textContent = "点击右上角开关即可重新启用，所有配置均已保留。";
       $("primaryActionBtn").textContent = "重新启用";
       $("primaryActionBtn").dataset.action = "enable";
+      $("minimizeBtn").hidden = true;
       $("readyTips").hidden = true;
       schedulePoll(false);
       return;
     }
 
     if (connected) {
+      const winLabel = b.windowState === "minimized" ? "后台最小化" : "前台可见";
       $("statusDot").className = "dot ok";
       $("statusTitle").textContent = "已启用 · 可以直接使用了";
       $("statusDesc").textContent = b.page?.currentModelText
-        ? `已连接 Microsoft 365 Copilot（当前网页档位：${b.page.currentModelText}）`
-        : "已连接 Microsoft 365 Copilot 网页，模型和网关均已自动就绪。";
+        ? `已连接 Microsoft 365 Copilot（${winLabel} · 档位：${b.page.currentModelText}）`
+        : `已连接 Microsoft 365 Copilot 网页（${winLabel}），模型和网关均已自动就绪。`;
       $("primaryActionBtn").textContent = "打开 Copilot 窗口";
       $("primaryActionBtn").dataset.action = "launch";
+      $("minimizeBtn").hidden = b.windowState === "minimized";
       $("readyTips").hidden = false;
       schedulePoll(false);
     } else if (waitingLogin) {
@@ -593,6 +608,7 @@
       $("statusDesc").textContent = "请在弹出的 Chrome / Edge 窗口完成登录，登录成功后这里会自动变成绿色。";
       $("primaryActionBtn").textContent = "再次打开登录窗口";
       $("primaryActionBtn").dataset.action = "launch";
+      $("minimizeBtn").hidden = true;
       $("readyTips").hidden = true;
       schedulePoll(true);
     } else {
@@ -601,6 +617,7 @@
       $("statusDesc").textContent = "点击下方按钮打开 Copilot 网页并登录一次，无需配置端口或密钥。";
       $("primaryActionBtn").textContent = "一键启用 · 打开 Copilot 登录";
       $("primaryActionBtn").dataset.action = "launch";
+      $("minimizeBtn").hidden = true;
       $("readyTips").hidden = true;
       schedulePoll(true);
     }
@@ -617,6 +634,9 @@
       if (syncForms) {
         $("bridgeMode").value = cfg.bridgeMode || "dom";
         $("copilotUrl").value = cfg.copilotUrl || "https://copilot.cloud.microsoft/chat/";
+        $("browserMode").value = cfg.browserMode === "visible" ? "visible" : "background";
+        $("browserAutostart").checked = cfg.browserAutostart !== false;
+        $("autoLaunchBrowser").checked = cfg.autoLaunchBrowser !== false;
         $("toolBridge").checked = Boolean(cfg.toolBridge);
         $("autoApproveTools").checked = Boolean(cfg.autoApproveTools);
 
@@ -689,14 +709,27 @@
         await api("api/ui/config", { method: "POST", body: JSON.stringify({ enabled: true }) });
         toast("已重新启用");
       } else {
-        await api("api/ui/launch-browser", { method: "POST", body: "{}" });
-        toast("已打开 Copilot，请登录 Microsoft 账号");
+        await api("api/ui/launch-browser", { method: "POST", body: JSON.stringify({ show: true }) });
+        toast("已打开 Copilot 窗口");
       }
       await refreshStatus({ silent: true });
     } catch (err) {
       toast(err.message);
     } finally {
       btn.disabled = false;
+    }
+  });
+
+  $("minimizeBtn").addEventListener("click", async () => {
+    $("minimizeBtn").disabled = true;
+    try {
+      await api("api/ui/window-state", { method: "POST", body: JSON.stringify({ state: "minimized" }) });
+      toast("已收起到后台");
+      await refreshStatus({ silent: true });
+    } catch (err) {
+      toast(err.message);
+    } finally {
+      $("minimizeBtn").disabled = false;
     }
   });
 
@@ -710,7 +743,7 @@
         method: "POST",
         body: JSON.stringify({
           model: $("testModel").value,
-          prompt: "用一句话回复：Copilot MCP Bridge 已连通。",
+          prompt: "用一句话回复：Copilot 网页版 已连通。",
         }),
       });
       out.textContent = `测试成功（${r.ms}ms）：\n${r.text}`;
@@ -729,6 +762,9 @@
         body: JSON.stringify({
           bridgeMode: $("bridgeMode").value,
           copilotUrl: $("copilotUrl").value,
+          browserMode: $("browserMode").value,
+          browserAutostart: $("browserAutostart").checked,
+          autoLaunchBrowser: $("autoLaunchBrowser").checked,
           toolBridge: $("toolBridge").checked,
           autoApproveTools: $("autoApproveTools").checked,
         }),

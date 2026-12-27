@@ -20,19 +20,65 @@ import {
 import { defaultDataDir, StateStore } from "./lib/store.mjs"
 import { CopilotBrowserDriver } from "./lib/browser-driver.mjs"
 
-const VIRTUAL_BASE_URL = "https://copilot-mcp-bridge.local/v1"
+const VIRTUAL_BASE_URL = "https://copilot-web.local/v1"
 const HERE = path.dirname(fileURLToPath(import.meta.url))
 
 let localServerPromise = null
 let gatewayWatch = null
 let directStoreRef = null
 let directDriverRef = null
+let browserPrewarmCheckedAt = 0
+let browserPrewarmInFlight = null
+let signalsHooked = false
+let isMagpieRuntime = false
+const BROWSER_PREWARM_CHECK_MS = 5_000
+
+// Keep the managed browser alive while the plugin (and Magpie) is running.
+// Runs periodically rather than once: a hot-reloaded host can start while the
+// previous host is still closing its Edge instance, so the first attempt may
+// see a dying browser; subsequent checks relaunch one once CDP is gone.
+function ensurePrewarmBrowser(driver, store, { force = false } = {}) {
+  if (browserPrewarmInFlight) return browserPrewarmInFlight
+  if (!driver || !store) return Promise.resolve()
+  const state = store.get?.() || {}
+  if (state.enabled === false || state.browserAutostart === false || state.autoLaunchBrowser === false) {
+    return Promise.resolve()
+  }
+  const now = Date.now()
+  if (!force && now - browserPrewarmCheckedAt < BROWSER_PREWARM_CHECK_MS) return Promise.resolve()
+  browserPrewarmCheckedAt = now
+  browserPrewarmInFlight = (async () => {
+    try {
+      let alive = false
+      try {
+        const targets = await driver.listTargets?.()
+        alive = Array.isArray(targets)
+      } catch {}
+      if (alive) return
+      const wantBackground = state.browserMode !== "visible"
+      const status = await driver.launchBrowser?.({ show: false, background: wantBackground })
+      if (status && status.cdpConnected === false) {
+        console.error(`[${PROVIDER_ID}] browser prewarm not connected: ${status.error || "unknown error"}`)
+      }
+    } catch (err) {
+      console.error(`[${PROVIDER_ID}] browser prewarm failed:`, err?.message || err)
+    } finally {
+      browserPrewarmInFlight = null
+    }
+  })()
+  return browserPrewarmInFlight
+}
 
 function getDirectDriver() {
   const dir = defaultDataDir()
   if (!directStoreRef || !directDriverRef || directStoreRef.dataDir !== dir) {
     directStoreRef = new StateStore(dir)
-    directDriverRef = new CopilotBrowserDriver({ store: directStoreRef })
+    directDriverRef = new CopilotBrowserDriver({
+      store: directStoreRef,
+      spawnWatchdog: isMagpieRuntime || Boolean(process.env.MAGPIE_PLUGIN_HOST),
+    })
+  } else if (isMagpieRuntime) {
+    directDriverRef._spawnWatchdog = true
   }
   return { store: directStoreRef, driver: directDriverRef }
 }
@@ -72,19 +118,24 @@ async function probeExistingGateway(port) {
   }
 }
 
-function ensureLocalService(port, { autoStartTunnel = false } = {}) {
+function ensureLocalService(port, { autoStartTunnel = false, autostartBrowser = false } = {}) {
   if (!localServerPromise) {
     localServerPromise = (async () => {
       if (await probeExistingGateway(port)) {
         return { port, reused: true, stop: async () => {} }
       }
       const m = await import(pathToFileURL(path.join(HERE, "server.mjs")).href)
+      const magpieHost = isMagpieRuntime || Boolean(process.env.MAGPIE_PLUGIN_HOST)
       const svc = await m.startServer({
         port,
         autoStartTunnel,
         silentOnBusy: true,
-        releaseOnStdinEnd: Boolean(process.env.MAGPIE_PLUGIN_HOST),
+        releaseOnStdinEnd: magpieHost,
+        spawnWatchdog: magpieHost,
       })
+      if (autostartBrowser) {
+        ensurePrewarmBrowser(svc.driver, svc.store, { force: true })
+      }
       return svc
     })().catch((err) => {
       localServerPromise = null
@@ -95,13 +146,19 @@ function ensureLocalService(port, { autoStartTunnel = false } = {}) {
   return localServerPromise
 }
 
-async function stopLocalService() {
+async function stopLocalService({ closeDirect = false } = {}) {
   const pending = localServerPromise
   localServerPromise = null
+  browserPrewarmCheckedAt = 0
   const svc = await pending?.catch(() => null)
   try {
-    await svc?.stop?.()
+    await svc?.stop?.({ closeBrowser: true })
   } catch {}
+  if (closeDirect && directDriverRef) {
+    try {
+      await directDriverRef.closeBrowser?.({ onlyOwned: true })
+    } catch {}
+  }
 }
 
 function isLocalProxyEnabled(magpie, pluginOptions) {
@@ -111,6 +168,15 @@ function isLocalProxyEnabled(magpie, pluginOptions) {
 }
 
 function watchLocalService(magpie, pluginOptions) {
+  const autostartBrowser = Boolean(magpie || pluginOptions?.autostartBrowser === true)
+  if (!signalsHooked) {
+    signalsHooked = true
+    const onStop = () => {
+      stopLocalService({ closeDirect: true }).catch(() => {})
+    }
+    process.once("SIGTERM", onStop)
+    process.once("SIGINT", onStop)
+  }
   let seenOn = false
   const tick = async () => {
     const wanted = isLocalProxyEnabled(magpie, pluginOptions)
@@ -118,9 +184,24 @@ function watchLocalService(magpie, pluginOptions) {
     const autoTunnel = getBoolOption(magpie, "auto_tunnel", false)
     if (wanted) {
       seenOn = true
-      await ensureLocalService(port, { autoStartTunnel: autoTunnel })
-    } else if (seenOn && localServerPromise) {
-      await stopLocalService()
+      let svc = await ensureLocalService(port, { autoStartTunnel: autoTunnel, autostartBrowser })
+      // If we were riding on another process's gateway and it went away,
+      // start our own instance instead of failing forever.
+      if (svc?.reused && !(await probeExistingGateway(port))) {
+        localServerPromise = null
+        svc = await ensureLocalService(port, { autoStartTunnel: autoTunnel, autostartBrowser })
+      }
+      if (autostartBrowser && svc?.driver) {
+        ensurePrewarmBrowser(svc.driver, svc.store)
+      }
+    } else {
+      if (seenOn && localServerPromise) {
+        await stopLocalService({ closeDirect: false })
+      }
+      if (autostartBrowser) {
+        const direct = getDirectDriver()
+        ensurePrewarmBrowser(direct.driver, direct.store)
+      }
     }
   }
   if (gatewayWatch) clearInterval(gatewayWatch)
@@ -148,8 +229,11 @@ function parseRemoteAuthKey(rawKey) {
   return { mode: "local", apiKey: s }
 }
 
-export const CopilotMcpBridgePlugin = async (input = {}, options = {}) => {
+export const CopilotWebPlugin = async (input = {}, options = {}) => {
   const magpie = input?.magpie
+  if (magpie || process.env.MAGPIE_PLUGIN_HOST) {
+    isMagpieRuntime = true
+  }
   if (magpie || options?.localProxy === true || options?.local_proxy === true) {
     watchLocalService(magpie, options)
   }
@@ -228,7 +312,7 @@ export const CopilotMcpBridgePlugin = async (input = {}, options = {}) => {
         const parsedAuth = parseRemoteAuthKey(stored.key || stored.access || "local")
 
         return {
-          apiKey: parsedAuth.apiKey || "copilot-mcp-bridge-local",
+          apiKey: parsedAuth.apiKey || "copilot-web-local",
           baseURL: parsedAuth.mode === "remote" ? parsedAuth.baseUrl : VIRTUAL_BASE_URL,
           async fetch(reqInput, init = {}) {
             const url = typeof reqInput === "string" ? reqInput : reqInput?.url || ""
@@ -276,7 +360,7 @@ export const CopilotMcpBridgePlugin = async (input = {}, options = {}) => {
               if (!svc?.driver) {
                 return buildProtocolErrorResponse(
                   "chat",
-                  Object.assign(new Error("Copilot MCP Bridge local service is not running"), {
+                  Object.assign(new Error("Copilot 网页版 local service is not running"), {
                     httpStatus: 503,
                     code: "service_unavailable",
                   }),
@@ -334,7 +418,7 @@ export const CopilotMcpBridgePlugin = async (input = {}, options = {}) => {
             if (currentState?.enabled === false) {
               return buildProtocolErrorResponse(
                 isMessages ? "anthropic" : isResponses ? "responses" : "chat",
-                Object.assign(new Error("Copilot MCP Bridge is paused. Enable it in the sidebar console."), {
+                Object.assign(new Error("Copilot 网页版 is paused. Enable it in the sidebar console."), {
                   httpStatus: 503,
                   code: "service_paused",
                 }),

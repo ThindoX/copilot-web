@@ -41,6 +41,7 @@ function timingSafeEquals(a, b) {
 }
 
 function readReqBody(req, maxBytes = 16 * 1024 * 1024) {
+  const controller = new AbortController()
   return new Promise((resolve, reject) => {
     const chunks = []
     let total = 0
@@ -54,6 +55,7 @@ function readReqBody(req, maxBytes = 16 * 1024 * 1024) {
       chunks.push(chunk)
     })
     req.on("end", () => resolve(Buffer.concat(chunks).toString("utf8")))
+    req.on("close", () => controller.abort())
     req.on("error", reject)
   })
 }
@@ -122,6 +124,7 @@ export async function startServer({
   driver = null,
   silentOnBusy = false,
   releaseOnStdinEnd = false,
+  spawnWatchdog = null,
 } = {}) {
   const store = new StateStore(dataDir || undefined)
   const cfg = store.get()
@@ -136,7 +139,7 @@ export async function startServer({
   await mcpServer.start()
 
   const tunnel = new TunnelManager({ store, mcpPort: mcpServer.port })
-  const activeDriver = driver || new CopilotBrowserDriver({ store, mcpServer, tunnel })
+  const activeDriver = driver || new CopilotBrowserDriver({ store, mcpServer, tunnel, spawnWatchdog })
   const recentLogs = []
 
   const pushLog = (entry) => {
@@ -331,7 +334,18 @@ export async function startServer({
           if (typeof body.toolBridge === "boolean") patch.toolBridge = body.toolBridge
           if (typeof body.autoApproveTools === "boolean") patch.autoApproveTools = body.autoApproveTools
           if (typeof body.requireApiKey === "boolean") patch.requireApiKey = body.requireApiKey
+          if (typeof body.autoLaunchBrowser === "boolean") patch.autoLaunchBrowser = body.autoLaunchBrowser
+          if (typeof body.browserAutostart === "boolean") patch.browserAutostart = body.browserAutostart
+          if (["background", "visible"].includes(body.browserMode)) patch.browserMode = body.browserMode
+          const prevMode = store.get().browserMode
           const updated = store.update(patch)
+          if (patch.browserMode && patch.browserMode !== prevMode && typeof activeDriver.setWindowState === "function") {
+            await activeDriver
+              .setWindowState(patch.browserMode === "visible" ? "normal" : "minimized", {
+                bringToFront: patch.browserMode === "visible",
+              })
+              .catch(() => {})
+          }
           return sendJson(res, 200, { ok: true, config: updated }, cors)
         } catch (err) {
           return sendJson(res, 400, { error: { message: err?.message || "Invalid config payload" } }, cors)
@@ -340,10 +354,25 @@ export async function startServer({
 
       if (pathname === "/api/ui/launch-browser" && req.method === "POST") {
         try {
-          const browser = await activeDriver.launchBrowser()
+          const body = JSON.parse((await readReqBody(req)) || "{}")
+          const show = body?.show !== false
+          const background = typeof body?.background === "boolean" ? body.background : undefined
+          const browser = await activeDriver.launchBrowser({ show, background })
           return sendJson(res, 200, { ok: true, browser }, cors)
         } catch (err) {
           return sendJson(res, Number(err?.httpStatus) || 500, { error: { message: err?.message || String(err) } }, cors)
+        }
+      }
+
+      if (pathname === "/api/ui/window-state" && req.method === "POST") {
+        try {
+          const body = JSON.parse((await readReqBody(req)) || "{}")
+          const state = body?.state === "normal" ? "normal" : "minimized"
+          const result = await activeDriver.setWindowState(state, { bringToFront: Boolean(body?.bringToFront ?? state === "normal") })
+          const browser = await activeDriver.getStatus().catch(() => null)
+          return sendJson(res, result?.ok ? 200 : 502, { ...result, browser }, cors)
+        } catch (err) {
+          return sendJson(res, 500, { error: { message: err?.message || String(err) } }, cors)
         }
       }
 
@@ -389,7 +418,14 @@ export async function startServer({
               { id: "gateway", label: "Local Gateway", ok: true, detail: `127.0.0.1:${actualPort}` },
               { id: "mcp", label: "MCP Server", ok: mcpServer.listening, detail: `127.0.0.1:${mcpServer.port} (${mcpServer.getStatus().toolCount} tools)` },
               { id: "chrome", label: "Chrome / Edge Binary", ok: Boolean(chromeBin), detail: chromeBin || "Not found" },
-              { id: "cdp", label: "Copilot Browser Tab (CDP)", ok: Boolean(browser.cdpConnected && browser.hasCopilotTab), detail: browser.hasCopilotTab ? browser.copilotUrl : browser.error || "Not connected" },
+              {
+                id: "cdp",
+                label: "Copilot Browser Tab (CDP)",
+                ok: Boolean(browser.cdpConnected && browser.hasCopilotTab),
+                detail: browser.hasCopilotTab
+                  ? `${browser.copilotUrl} [${browser.windowState || "unknown"}${browser.managed ? ", managed" : ""}]`
+                  : browser.error || "Not connected",
+              },
               { id: "cloudflared", label: "cloudflared (Tunnel)", ok: Boolean(cfBin), detail: cfBin || "Not installed (only needed for Quick Tunnel)" },
               {
                 id: "workspace",
@@ -414,7 +450,7 @@ export async function startServer({
             return sendJson(
               res,
               503,
-              { error: { message: "Copilot MCP Bridge is paused. Enable it in the sidebar console.", type: "service_paused" } },
+              { error: { message: "Copilot 网页版 is paused. Enable it in the sidebar console.", type: "service_paused" } },
               cors,
             )
           }
@@ -439,7 +475,7 @@ export async function startServer({
       return sendJson(res, 404, { error: { message: "Unknown UI endpoint" } }, cors)
     }
 
-    // OpenAI / Anthropic /v1/* endpoints (require cmb_ API key by default)
+    // OpenAI / Anthropic /v1/* endpoints (require cw_ API key by default)
     if (pathname.startsWith("/v1/")) {
       if (!checkApiAuth(req)) {
         return sendJson(
@@ -474,7 +510,7 @@ export async function startServer({
         if (state.enabled === false) {
           const pausedRes = buildProtocolErrorResponse(
             parsed.protocol,
-            Object.assign(new Error("Copilot MCP Bridge is paused. Enable it in the sidebar console."), {
+            Object.assign(new Error("Copilot 网页版 is paused. Enable it in the sidebar console."), {
               httpStatus: 503,
               code: "service_paused",
             }),
@@ -515,16 +551,29 @@ export async function startServer({
     })
   })
 
-  const stop = async () => {
-    tunnel.stop()
-    await mcpServer.stop()
-    await new Promise((resolve) => server.close(() => resolve()))
+  let stopPromise = null
+  const stop = ({ closeBrowser = true } = {}) => {
+    if (!stopPromise) {
+      stopPromise = (async () => {
+        tunnel.stop()
+        await mcpServer.stop()
+        if (closeBrowser && typeof activeDriver.closeBrowser === "function") {
+          await activeDriver.closeBrowser({ onlyOwned: true }).catch(() => {})
+        }
+        await new Promise((resolve) => {
+          server.close(() => resolve())
+          server.closeIdleConnections?.()
+          server.closeAllConnections?.()
+        })
+      })()
+    }
+    return stopPromise
   }
 
   if (releaseOnStdinEnd) {
     process.stdin.resume()
     process.stdin.once("end", () => {
-      stop().catch(() => {})
+      stop({ closeBrowser: true }).catch(() => {})
     })
   }
 
@@ -550,6 +599,11 @@ if (isMain) {
     .then((svc) => {
       console.log(`[${PROVIDER_ID}] Gateway listening on http://${host}:${svc.port}`)
       console.log(`[${PROVIDER_ID}] MCP server listening on http://${DEFAULT_LOCAL_HOST}:${svc.mcpPort}/mcp`)
+      const onSig = () => {
+        svc.stop({ closeBrowser: true }).finally(() => process.exit(0))
+      }
+      process.once("SIGINT", onSig)
+      process.once("SIGTERM", onSig)
     })
     .catch((err) => {
       console.error(`[${PROVIDER_ID}] Failed to start:`, err?.message || err)

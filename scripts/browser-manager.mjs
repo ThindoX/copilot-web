@@ -3,7 +3,7 @@ import fs from "node:fs"
 import { LocalWebSocket } from "../lib/ws-client.mjs"
 
 const DEFAULT_CDP_PORT = 29230
-const CHROME_PROFILE_DIR = "C:/Users/Xyn/.copilot-mcp-bridge/chrome-profile"
+const CHROME_PROFILE_DIR = "C:/Users/Xyn/.copilot-web/chrome-profile"
 
 export class BrowserManager {
   constructor() {

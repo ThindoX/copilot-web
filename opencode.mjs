@@ -1,1 +1,1 @@
-export { CopilotMcpBridgePlugin } from "./index.mjs"
+export { CopilotWebPlugin } from "./index.mjs"
