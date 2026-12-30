@@ -3,7 +3,7 @@
 # Copilot 网页版 (`copilot-web`)
 
 <p align="center">
-  <a href="https://github.com/ThindoX/copilot-web"><img src="https://img.shields.io/badge/Version-v0.2.0-blue?style=for-the-badge" alt="Version 0.2.0"></a>
+  <a href="https://github.com/ThindoX/copilot-web"><img src="https://img.shields.io/badge/Version-v0.2.3-blue?style=for-the-badge" alt="Version 0.2.3"></a>
   <a href="https://github.com/yetone/magpie"><img src="https://img.shields.io/badge/Magpie-Plugin-orange?style=for-the-badge" alt="Magpie Plugin"></a>
   <a href="https://github.com/ThindoX/copilot-web/blob/dev/LICENSE"><img src="https://img.shields.io/badge/License-MIT-green?style=for-the-badge" alt="MIT License"></a>
 </p>
@@ -16,7 +16,7 @@
 
 ---
 
-## ✨ 核心特性（v0.2.0）
+## ✨ 核心特性（v0.2.3）
 
 ### 1. ⚡ 毫秒级 SignalR 网络流解析（端到端延迟低至 ~7s）
 - **告别脆弱的 DOM 轮询**：彻底淘汰了旧版基于 DOM 变化检测（需等待多轮稳定状态，常需 30~60 秒甚至超时）的机制。
