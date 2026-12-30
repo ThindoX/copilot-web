@@ -10,7 +10,8 @@ import { execFileSync, spawn } from "node:child_process"
 import * as pluginModule from "../index.mjs"
 import * as opencodeModule from "../opencode.mjs"
 import { startServer } from "../server.mjs"
-import { CopilotBrowserDriver } from "../lib/browser-driver.mjs"
+import vm from "node:vm"
+import { CopilotBrowserDriver, PAGE_INSPECT_SCRIPT, buildModelSwitchScript } from "../lib/browser-driver.mjs"
 import { DEFAULT_LOCAL_PORT, PACKAGE_VERSION } from "../lib/constants.mjs"
 import { StateStore } from "../lib/store.mjs"
 import { ToolCallStreamSplitter, extractToolCallsFromText } from "../lib/tool-bridge.mjs"
@@ -884,4 +885,263 @@ test("9. Browser lifecycle ownership, window state API, and watchdog cleanup", a
     })
     fs.rmSync(dataDir, { recursive: true, force: true })
   }
+})
+
+function createMockCopilotEnv({
+  switcher = null,
+  retryBtn = null,
+  menuItems = [],
+  clickOpensAfter = 1,
+  portalDelayPolls = 0,
+  switchChangesText = true,
+  readyState = "complete",
+  inHeader = true,
+} = {}) {
+  let menuOpen = false
+  let clickCount = 0
+  let pollsSinceOpen = 0
+  const events = []
+
+  const makeEl = (cfg) => {
+    const el = {
+      tagName: cfg.tagName || "BUTTON",
+      id: cfg.id || "",
+      innerText: cfg.text || "",
+      textContent: cfg.textContent ?? cfg.text ?? "",
+      disabled: Boolean(cfg.disabled),
+      _attrs: { ...(cfg.attrs || {}) },
+      _hidden: Boolean(cfg.hidden),
+      getAttribute(name) {
+        return Object.prototype.hasOwnProperty.call(this._attrs, name) ? this._attrs[name] : null
+      },
+      setAttribute(name, val) {
+        this._attrs[name] = String(val)
+      },
+      getBoundingClientRect() {
+        return this._hidden ? { width: 0, height: 0 } : { width: 80, height: 30 }
+      },
+      getRootNode() {
+        return document
+      },
+      closest(sel) {
+        if (sel === "header" && (cfg.inHeader ?? inHeader)) return {}
+        return null
+      },
+      dispatchEvent(ev) {
+        events.push({ target: this.id || this.tagName, key: ev?.key })
+        if (ev?.key === "Escape") {
+          menuOpen = false
+          if (switcherEl) switcherEl.setAttribute("aria-expanded", "false")
+        }
+        return true
+      },
+      click() {
+        if (cfg.onClick) cfg.onClick(el)
+      },
+    }
+    return el
+  }
+
+  let switcherEl = null
+  const itemEls = menuItems.map((it) =>
+    makeEl({
+      tagName: "DIV",
+      text: it.text,
+      attrs: {
+        role: it.role || "menuitemradio",
+        "data-testid": it.testId || "",
+        "aria-checked": String(Boolean(it.checked)),
+        ...(it.disabled ? { "aria-disabled": "true" } : {}),
+      },
+      onClick(self) {
+        menuOpen = false
+        if (switcherEl) {
+          switcherEl.setAttribute("aria-expanded", "false")
+          if (switchChangesText) {
+            switcherEl.innerText = it.nextText ?? it.text
+            switcherEl.textContent = it.nextText ?? it.text
+            if (it.nextAria) switcherEl.setAttribute("aria-label", it.nextAria)
+          }
+        }
+        for (const other of itemEls) other.setAttribute("aria-checked", "false")
+        self.setAttribute("aria-checked", "true")
+      },
+    }),
+  )
+
+  if (switcher) {
+    switcherEl = makeEl({
+      ...switcher,
+      onClick() {
+        clickCount += 1
+        if (clickCount >= clickOpensAfter) {
+          menuOpen = !menuOpen
+          pollsSinceOpen = 0
+          switcherEl.setAttribute("aria-expanded", menuOpen ? "true" : "false")
+        }
+      },
+    })
+  }
+
+  const retryEl = retryBtn ? makeEl(retryBtn) : null
+  const editorEl = makeEl({
+    tagName: "DIV",
+    id: "m365-chat-editor-target-element",
+    attrs: { role: "textbox", contenteditable: "true" },
+  })
+
+  const allNodes = () => {
+    const out = [editorEl]
+    if (retryEl) out.push(retryEl)
+    if (switcherEl) out.push(switcherEl)
+    if (menuOpen) {
+      pollsSinceOpen += 1
+      if (pollsSinceOpen > portalDelayPolls) out.push(...itemEls)
+    }
+    return out
+  }
+
+  const matchesSelector = (el, selPart) => {
+    const s = selPart.trim()
+    if (!s) return false
+    if (s === "*") return true
+    if (s.startsWith("#")) return el.id === s.slice(1)
+    if (s.includes('[aria-haspopup="menu"]')) {
+      const tagOk = s.startsWith("button") ? el.tagName === "BUTTON" : el.getAttribute("role") === "button"
+      return tagOk && el.getAttribute("aria-haspopup") === "menu"
+    }
+    const tidExact = s.match(/^\[data-testid="([^"]+)"\]$/)
+    if (tidExact) return el.getAttribute("data-testid") === tidExact[1]
+    const tidContains = s.match(/^\[data-testid\*="([^"]+)"\s*i\]$/)
+    if (tidContains) return String(el.getAttribute("data-testid") || "").toLowerCase().includes(tidContains[1].toLowerCase())
+    const roleMatch = s.match(/^\[role="([^"]+)"\]$/)
+    if (roleMatch) return el.getAttribute("role") === roleMatch[1]
+    return false
+  }
+
+  const document = {
+    readyState,
+    title: "Copilot Test",
+    getElementById(id) {
+      return allNodes().find((n) => n.id === id) || null
+    },
+    querySelectorAll(selector) {
+      const parts = selector.split(",")
+      return allNodes().filter((el) => parts.some((p) => matchesSelector(el, p)))
+    },
+    dispatchEvent(ev) {
+      events.push({ target: "document", key: ev?.key })
+      if (ev?.key === "Escape") {
+        menuOpen = false
+        if (switcherEl) switcherEl.setAttribute("aria-expanded", "false")
+      }
+      return true
+    },
+  }
+
+  const ctx = vm.createContext({
+    document,
+    location: { href: "https://copilot.cloud.microsoft/home" },
+    getComputedStyle: () => ({ display: "block", visibility: "visible", opacity: "1" }),
+    KeyboardEvent: class KeyboardEvent {
+      constructor(type, init = {}) {
+        this.type = type
+        this.key = init.key
+        this.bubbles = Boolean(init.bubbles)
+      }
+    },
+    Date,
+    setTimeout,
+    clearTimeout,
+    Promise,
+  })
+  return {
+    run: (script) => vm.runInContext(script, ctx),
+    getSwitcher: () => switcherEl,
+    getClickCount: () => clickCount,
+  }
+}
+
+test("10. Model switcher detects Fluent UI menu button, switches via testid/text, and verifies state", async () => {
+  // New Fluent UI DOM with dynamic React id and a distracting retry button
+  const fluent = createMockCopilotEnv({
+    retryBtn: {
+      id: "menu_r_dk_",
+      text: "",
+      inHeader: false,
+      attrs: { "aria-haspopup": "menu", "aria-label": "请重试 已使用 自动" },
+    },
+    switcher: {
+      id: "menu_R_chl55f516bb9v4sb5d5_",
+      text: "自动",
+      textContent: "自动自动，模型选择器",
+      attrs: { role: "button", "aria-haspopup": "menu", "aria-label": "自动，模型选择器" },
+    },
+    menuItems: [
+      { testId: "gptSubMenuModelTrigger-Magic", text: "自动 决定要思考多长时间", nextText: "自动", checked: true },
+      { testId: "gptSubMenuModelTrigger-Chat", text: "快速响应 立即回答", nextText: "快速响应", checked: false },
+      { testId: "gptSubMenuModelTrigger-Reasoning", text: "深度思考 思考更长的时间以获得更好的回答", nextText: "深度思考", checked: false },
+    ],
+    clickOpensAfter: 2, // Simulate first click landing before hydration
+    portalDelayPolls: 1, // Simulate portal mounting after click
+  })
+  const inspected = fluent.run(PAGE_INSPECT_SCRIPT)
+  assert.equal(inspected.currentModelText, "自动")
+
+  const switched = await fluent.run(buildModelSwitchScript("gpt-deep"))
+  assert.equal(switched.verified, true)
+  assert.equal(switched.switched, true)
+  assert.equal(switched.matchedBy, "testid")
+  assert.equal(switched.after, "深度思考")
+  assert.ok(fluent.getClickCount() >= 2)
+
+  // Calling again when already on 深度思考 returns verified without reopening
+  const clicksBefore = fluent.getClickCount()
+  const already = await fluent.run(buildModelSwitchScript("gpt-deep"))
+  assert.equal(already.verified, true)
+  assert.equal(already.switched, false)
+  assert.equal(already.already, "深度思考")
+  assert.equal(fluent.getClickCount(), clicksBefore)
+
+  // Legacy #gptModeSwitcher with English copy still works via text matching
+  const legacy = createMockCopilotEnv({
+    switcher: { id: "gptModeSwitcher", text: "Quick response", attrs: { "aria-haspopup": "menu" } },
+    menuItems: [
+      { text: "Quick response", nextText: "Quick response", checked: true },
+      { text: "Think deeper", nextText: "Think deeper", checked: false },
+    ],
+  })
+  const legacyRes = await legacy.run(buildModelSwitchScript("gpt-deep"))
+  assert.equal(legacyRes.verified, true)
+  assert.equal(legacyRes.matchedBy, "text")
+  assert.equal(legacyRes.after, "Think deeper")
+
+  // Non-ZH/EN locale switches via data-testid and verifies button text changed
+  const ja = createMockCopilotEnv({
+    switcher: { id: "menu_R_ja_", text: "自動", attrs: { role: "button", "aria-haspopup": "menu", "aria-label": "自動、model selector" } },
+    menuItems: [
+      { testId: "gptSubMenuModelTrigger-Magic", text: "自動", nextText: "自動", checked: true },
+      { testId: "gptSubMenuModelTrigger-Reasoning", text: "深く考える", nextText: "深く考える", checked: false },
+    ],
+  })
+  const jaRes = await ja.run(buildModelSwitchScript("gpt-deep"))
+  assert.equal(jaRes.verified, true)
+  assert.equal(jaRes.matchedBy, "testid")
+  assert.equal(jaRes.verifiedBy, "testid_text_change")
+
+  // Missing switcher fails loudly with verified=false
+  const missing = createMockCopilotEnv({ switcher: null })
+  const missingRes = await missing.run(buildModelSwitchScript("gpt-deep"))
+  assert.equal(missingRes.verified, false)
+  assert.equal(missingRes.reason, "no_switcher")
+
+  // Unchanged button text after click fails verification
+  const stuck = createMockCopilotEnv({
+    switcher: { id: "menu_R_stuck_", text: "自动", attrs: { role: "button", "aria-haspopup": "menu", "aria-label": "自动，模型选择器" } },
+    menuItems: [{ testId: "gptSubMenuModelTrigger-Reasoning", text: "深度思考", nextText: "深度思考", checked: false }],
+    switchChangesText: false,
+  })
+  const stuckRes = await stuck.run(buildModelSwitchScript("gpt-deep"))
+  assert.equal(stuckRes.verified, false)
+  assert.equal(stuckRes.reason, "verify_timeout")
 })
