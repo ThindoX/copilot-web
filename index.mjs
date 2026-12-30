@@ -3,6 +3,7 @@ import { fileURLToPath, pathToFileURL } from "node:url"
 import {
   DEFAULT_LOCAL_HOST,
   DEFAULT_LOCAL_PORT,
+  DEFAULT_MCP_PORT,
   DEFAULT_MODELS,
   NPM_CHAT,
   PROVIDER_ID,
@@ -118,7 +119,7 @@ async function probeExistingGateway(port) {
   }
 }
 
-function ensureLocalService(port, { autoStartTunnel = false, autostartBrowser = false } = {}) {
+function ensureLocalService(port, { mcpPort = null, autoStartTunnel = false, autostartBrowser = false } = {}) {
   if (!localServerPromise) {
     localServerPromise = (async () => {
       if (await probeExistingGateway(port)) {
@@ -128,6 +129,7 @@ function ensureLocalService(port, { autoStartTunnel = false, autostartBrowser = 
       const magpieHost = isMagpieRuntime || Boolean(process.env.MAGPIE_PLUGIN_HOST)
       const svc = await m.startServer({
         port,
+        mcpPort,
         autoStartTunnel,
         silentOnBusy: true,
         releaseOnStdinEnd: magpieHost,
@@ -181,15 +183,16 @@ function watchLocalService(magpie, pluginOptions) {
   const tick = async () => {
     const wanted = isLocalProxyEnabled(magpie, pluginOptions)
     const port = getNumberOption(magpie, "port", pluginOptions?.port || DEFAULT_LOCAL_PORT)
+    const mcpPort = getNumberOption(magpie, "mcp_port", pluginOptions?.mcp_port || DEFAULT_MCP_PORT)
     const autoTunnel = getBoolOption(magpie, "auto_tunnel", false)
     if (wanted) {
       seenOn = true
-      let svc = await ensureLocalService(port, { autoStartTunnel: autoTunnel, autostartBrowser })
+      let svc = await ensureLocalService(port, { mcpPort, autoStartTunnel: autoTunnel, autostartBrowser })
       // If we were riding on another process's gateway and it went away,
       // start our own instance instead of failing forever.
       if (svc?.reused && !(await probeExistingGateway(port))) {
         localServerPromise = null
-        svc = await ensureLocalService(port, { autoStartTunnel: autoTunnel, autostartBrowser })
+        svc = await ensureLocalService(port, { mcpPort, autoStartTunnel: autoTunnel, autostartBrowser })
       }
       if (autostartBrowser && svc?.driver) {
         ensurePrewarmBrowser(svc.driver, svc.store)
@@ -255,6 +258,13 @@ export const CopilotWebPlugin = async (input = {}, options = {}) => {
           label: "Local Port",
           description: `Loopback port for the local gateway and console (default ${DEFAULT_LOCAL_PORT})`,
           default: DEFAULT_LOCAL_PORT,
+        },
+        {
+          key: "mcp_port",
+          type: "number",
+          label: "MCP Port",
+          description: `Loopback port for the Streamable HTTP MCP server (default ${DEFAULT_MCP_PORT})`,
+          default: DEFAULT_MCP_PORT,
         },
         {
           key: "bridge_mode",
@@ -332,6 +342,7 @@ export const CopilotWebPlugin = async (input = {}, options = {}) => {
             // Evaluate options dynamically on every request
             const localProxyEnabled = isLocalProxyEnabled(magpie, options)
             const port = getNumberOption(magpie, "port", options?.port || DEFAULT_LOCAL_PORT)
+            const mcpPort = getNumberOption(magpie, "mcp_port", options?.mcp_port || DEFAULT_MCP_PORT)
             const bridgeModeOption = getOption(magpie, "bridge_mode", undefined)
             const toolBridge = getBoolOption(magpie, "tool_bridge", true)
             const autoTunnel = getBoolOption(magpie, "auto_tunnel", false)
@@ -348,7 +359,7 @@ export const CopilotWebPlugin = async (input = {}, options = {}) => {
             let activeDriver = null
             let activeStore = null
             if (localProxyEnabled) {
-              const svc = await ensureLocalService(port, { autoStartTunnel: autoTunnel })
+              const svc = await ensureLocalService(port, { mcpPort, autoStartTunnel: autoTunnel })
               if (svc?.reused) {
                 const target = `http://${DEFAULT_LOCAL_HOST}:${port}${reqPathname}`
                 const localApiKey = new StateStore().get().apiKey
