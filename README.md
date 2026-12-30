@@ -3,9 +3,9 @@
 # Copilot 网页版 (`copilot-web`)
 
 <p align="center">
-  <a href="https://github.com/ThindoX/copilot-web"><img src="https://img.shields.io/badge/Version-v0.2.0-blue?style=for-the-badge" alt="Version 0.2.0"></a>
+  <a href="https://github.com/ThindoX/copilot-web"><img src="https://img.shields.io/badge/Version-v0.2.3-blue?style=for-the-badge" alt="Version 0.2.3"></a>
   <a href="https://github.com/yetone/magpie"><img src="https://img.shields.io/badge/Magpie-Plugin-orange?style=for-the-badge" alt="Magpie Plugin"></a>
-  <a href="https://github.com/ThindoX/copilot-web/blob/dev/LICENSE"><img src="https://img.shields.io/badge/License-MIT-green?style=for-the-badge" alt="MIT License"></a>
+  <a href="https://github.com/ThindoX/copilot-web/blob/main/LICENSE"><img src="https://img.shields.io/badge/License-MIT-green?style=for-the-badge" alt="MIT License"></a>
 </p>
 
 非官方 [Magpie（喜鹊）](https://github.com/yetone/magpie) 插件，将 **Microsoft 365 Copilot 网页版**（`https://copilot.cloud.microsoft`）通过 Chromium CDP 桥接为本地 OpenAI / Anthropic 兼容的 API 供应商，并内置本地工作区 MCP 服务（Coding Tools 风格）与 Cloudflare 穿透隧道。
@@ -16,7 +16,7 @@
 
 ---
 
-## ✨ 核心特性（v0.2.0）
+## ✨ 核心特性（v0.2.x）
 
 ### 1. ⚡ 毫秒级 SignalR 网络流解析（端到端延迟低至 ~7s）
 - **告别脆弱的 DOM 轮询**：彻底淘汰了旧版基于 DOM 变化检测（需等待多轮稳定状态，常需 30~60 秒甚至超时）的机制。
@@ -138,6 +138,25 @@ magpie plugin login copilot-web
 - **零凭证存储**：不接管、不重放、不导出微软身份认证凭证，所有 Web 请求均由原生浏览器环境自身的 Cookie 容器安全处理。
 - **独立环境**：使用专用独立的用户目录（`~/.config/copilot-web/chrome-profile`），不污染日常使用的主浏览器数据。
 - **敏感信息过滤**：`/health` 等接口不输出任何公网地址或密钥，控制台接口具备一次一密的 UI Token 保护。
+
+---
+
+## 📝 更新日志
+
+### v0.2.3 (2026-12-30)
+- **修复深度思考 / 模型档位切换失效**：适配新版 Microsoft 365 Copilot 网页版 Fluent UI 菜单选择器（`button[aria-haspopup="menu"]`、`data-testid="gptSubMenuModelTrigger-*"`）并保留旧版 `#gptModeSwitcher` 兼容，避免误匹配消息重试按钮。
+- **切换状态校验与显式报错**：支持水合重试与切换后按钮状态校验；当请求非 `auto` 档位（如 `copilot-gpt-deep`）但切换失败时抛出 `503 model_switch_failed`，不再静默退回默认档位。
+- **版本与测试完善**：对齐 `PACKAGE_VERSION` 与 `package.json` 版本号，补充 Fluent UI 模型选择器自动化测试。
+
+### v0.2.2 (2026-12-30)
+- 递增补丁版本号以同步发布动态 `mcp_port` 配置修复。
+
+### v0.2.1 (2026-12-30)
+- **MCP 端口可配置**：在 Magpie 插件配置项中暴露 `mcp_port`（默认 `14331`）并动态传入服务启动逻辑，避免与既有服务端口冲突。
+- **优化停机连接清理**：增强 `server.mjs` 关闭时的连接销毁与空闲连接回收，减少 Windows 下重启触发 `EADDRINUSE` 端口残留。
+
+### v0.2.0
+- 重构 SignalR Chathub 网络流解析、Watchdog 生命周期托管、后台最小化静默模式，并适配新版 Copilot `/home` 与 `/chat/` 界面。
 
 ---
 
