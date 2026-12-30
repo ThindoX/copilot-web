@@ -561,9 +561,12 @@ export async function startServer({
           await activeDriver.closeBrowser({ onlyOwned: true }).catch(() => {})
         }
         await new Promise((resolve) => {
-          server.close(() => resolve())
-          server.closeIdleConnections?.()
+          server.close(() => { resolve() })
           server.closeAllConnections?.()
+          // 强制清理以防 Windows 套接字在进程退出前未及时释放
+          setTimeout(() => {
+            if (typeof server.closeIdleConnections === 'function') server.closeIdleConnections()
+          }, 100)
         })
       })()
     }
